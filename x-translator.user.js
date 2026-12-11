@@ -17,7 +17,7 @@
 // @name:it       CoserOps X(Twitter) Traduttore
 // @namespace    coserops/x-twitter-translator
 // @author       CoserOps
-// @version      v20261025.1351
+// @version      v20261211.1742
 // @description  在 X 首页时间流的 Grok 按钮左侧添加翻译按钮，使用自己的 API Key 和自选模型，支持官方或自定义兼容接口，在右侧面板显示译文。
 // @description:zh-TW 在 X 首頁時間軸的 Grok 按鈕左側新增翻譯按鈕，使用自己的 API Key 與自選模型，支援官方或自訂相容介面，於右側面板顯示譯文。
 // @description:en Translate X home timeline posts using a button next to Grok. Use your own API key and model with official or custom compatible endpoints, and view translations in a right-side panel.
@@ -60,7 +60,7 @@
   const REQUEST_TIMEOUT_MS = 30000;
   const SCAN_DELAY_MS = 40;
   const ROUTE_POLL_INTERVAL_MS = 500;
-  const SCRIPT_VERSION = 'v20261025.1351';
+  const SCRIPT_VERSION = 'v20261211.1742';
   const providers = {
     deepseek: {
       label: 'DeepSeek',
@@ -2279,14 +2279,26 @@
     }
     return translation;
   }
+  const tweetSelector = '[data-testid="tweet"], article';
   const quoteSelector = '[role="link"], [data-testid="quoteTweet"], [data-testid="quotedTweet"]';
+  const legacyTextSelector = '[data-testid="tweetText"]';
+  // X omits lang on the visible body when it displays its automatic translation.
+  const timelineTextSelector = 'div[dir="auto"]:is([lang], .whitespace-pre-wrap)';
 
   function belongsToArticle(node, article) {
-    if (node.closest('article[data-testid="tweet"]') !== article) {
+    if (node.closest(tweetSelector) !== article) {
       return false;
     }
     const quote = node.closest(quoteSelector);
     return !quote || quote === article || !article.contains(quote);
+  }
+
+  function postTextNodes(article) {
+    const legacy = Array.from(article.querySelectorAll(legacyTextSelector)).filter(node => belongsToArticle(node, article));
+    if (legacy.length) return legacy;
+    return Array.from(article.querySelectorAll(timelineTextSelector)).filter(node =>
+      belongsToArticle(node, article) && !node.closest('a,button,[role="button"]') &&
+      !node.parentElement.closest(timelineTextSelector));
   }
 
   function readTextContent(node) {
@@ -2296,8 +2308,8 @@
     if (node.nodeType !== Node.ELEMENT_NODE) {
       return '';
     }
-    if (node.matches('article,script,style,[data-testid="quoteTweet"],[data-testid="quotedTweet"]') ||
-    (node.matches('[role="link"]') && node.querySelector('[data-testid="tweetText"]'))) {
+    if (node.matches(tweetSelector + ',button,[role="button"],script,style,[data-testid="quoteTweet"],[data-testid="quotedTweet"]') ||
+      (node.matches('[role="link"]') && node.querySelector(legacyTextSelector + ',' + timelineTextSelector))) {
       return '';
     }
     if (node.tagName === 'BR') {
@@ -2314,7 +2326,7 @@
    * @returns {{text: string, language: string}} Text and hint excluding quoted posts.
    */
   function readPost(article) {
-    const nodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]')).filter(node => belongsToArticle(node, article));
+    const nodes = postTextNodes(article);
     const languages = nodes.map(node => node.getAttribute('lang') || '');
     // Never inherit document/UI language or a quoted post's hint. Conflicting blocks are unknown.
     const language = languages.length && languages.every(value => value === languages[0]) ? languages[0] : 'und';
@@ -2350,21 +2362,21 @@
     if (/^\/(?:[A-Za-z0-9_]+|i\/web)\/status\/\d+\/?$/.test(location.pathname)) {
       return true;
     }
-    if (!['/', '/home'].includes(location.pathname)) {
-      return false;
-    }
-    const selected = document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
-    return !selected || /^(For you|Following|为你推荐|推荐|正在关注|关注)$/i.test(selected.textContent.trim());
+    return location.pathname === '/' || /^\/home\/?$/.test(location.pathname);
   }
 
-  function findGrokButton(article) {
-    return Array.from(article.querySelectorAll('button,[role="button"]')).find(node => {
-      if (!belongsToArticle(node, article) || node.closest('[data-testid="tweetText"]')) {
+  function findTranslationAnchor(article) {
+    if (article.parentElement.closest(tweetSelector + ',' + quoteSelector)) return;
+    const grok = Array.from(article.querySelectorAll('button,[role="button"]')).find(node => {
+      if (!belongsToArticle(node, article) || node.closest(legacyTextSelector + ',' + timelineTextSelector + ',[hidden],[aria-hidden="true"]')) {
         return false;
       }
       const semantic = ['aria-label', 'title', 'data-testid'].map(attr => node.getAttribute(attr) || '').join(' ');
-      return /\bgrok\b|grok[-_]?button/i.test(semantic);
+      return /\bgrok\b|grok[-_]?button/i.test(semantic) || node.getAttribute('aria-label') === 'Explain this post';
     });
+    // X wraps the Explain button in its own tooltip trigger.
+    if (grok?.parentElement.matches('span') && grok.parentElement.childElementCount === 1) return grok.parentElement;
+    return grok || postTextNodes(article)[0];
   }
   function positionLauncher() {
     let anchor;
@@ -2383,6 +2395,7 @@
     launcher.style.bottom = anchor ? `${window.innerHeight - anchor.top + 12}px` : '';
   }
   let scanScheduled = false;
+  const translationControls = new Map();
 
   /** Reconcile controls with current routes and recycled X article nodes.
    * @returns {void}
@@ -2395,38 +2408,30 @@
     }
     positionLauncher();
     const supported = isTranslationPage();
-    removeObsoleteControls(supported);
-    if (!supported) {
-      if (!panel.hidden && !panelOpenedFromLauncher) {
-        invalidate();
-        panel.hidden = true;
+    const obsolete = new Set(translationControls.keys());
+    if (supported) {
+      for (const article of document.querySelectorAll(tweetSelector)) {
+        const anchor = findTranslationAnchor(article);
+        if (!anchor) continue;
+        let control = translationControls.get(article);
+        if (!control) {
+          control = createTranslationControl(article);
+          translationControls.set(article, control);
+        }
+        if (anchor.previousElementSibling !== control) anchor.before(control);
+        obsolete.delete(article);
       }
-      return;
+    } else if (!panel.hidden && !panelOpenedFromLauncher) {
+      invalidate();
+      panel.hidden = true;
     }
-    for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
-      insertTranslationControl(article);
+    for (const article of obsolete) {
+      translationControls.get(article).remove();
+      translationControls.delete(article);
     }
   }
 
-  function removeObsoleteControls(supported) {
-    for (const control of document.querySelectorAll('.xt-translate')) {
-      const article = control.closest('article[data-testid="tweet"]');
-      const grok = article && findGrokButton(article);
-      if (!supported || !grok || control.nextElementSibling !== grok) {
-        control.remove();
-      }
-    }
-  }
-
-  function insertTranslationControl(article) {
-    // Quoted cards and nested articles never receive independent controls.
-    if (article.parentElement.closest('article[data-testid="tweet"],' + quoteSelector)) {
-      return;
-    }
-    const grok = findGrokButton(article);
-    if (!grok || grok.previousElementSibling?.classList.contains('xt-translate')) {
-      return;
-    }
+  function createTranslationControl(article) {
     const control = createButton('译', event => {
       event.preventDefault();
       event.stopPropagation();
@@ -2440,7 +2445,7 @@
     }, 'xt-translate');
     control.setAttribute('aria-label', '翻译这条推文');
     control.title = '翻译这条推文';
-    grok.before(control);
+    return control;
   }
 
   function scheduleScan() {
@@ -2454,7 +2459,7 @@
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ['aria-label', 'title', 'data-testid', 'aria-selected'],
+    attributeFilter: ['aria-label', 'title', 'data-testid', 'role', 'hidden', 'aria-hidden', 'dir', 'lang'],
   });
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('resize', scheduleScan);

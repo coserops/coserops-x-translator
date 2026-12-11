@@ -60,7 +60,7 @@ test('metadata permits custom hosts and contains no external scripts or backend'
   assert.doesNotMatch(source, /@require|console\./);
 });
 
-test('strict insertion before own Grok, no duplicates, no quote buttons, late Grok', async t => {
+test('each post keeps one button as Grok appears or disappears and skips quotes', async t => {
   const app = setup(t); const a = await app.post();
   assert.equal(control(a).nextElementSibling.getAttribute('aria-label'), 'Ask Grok');
   assert.equal(control(a).parentNode.tagName, 'HEADER');
@@ -69,11 +69,86 @@ test('strict insertion before own Grok, no duplicates, no quote buttons, late Gr
   a.append(quote); await tick();
   assert.equal(a.querySelectorAll('.xt-translate').length, 1);
   assert.equal(quote.querySelector('.xt-translate'), null);
-  const late = await app.post('Late', false); assert.equal(control(late), null);
+  const late = await app.post('Late', false);
+  const fallback = control(late);
+  assert.equal(fallback.nextElementSibling.dataset.testid, 'tweetText');
   late.querySelector('header').insertAdjacentHTML('beforeend', '<button data-testid="grokButton">G</button>');
   await tick(); assert.equal(control(late).nextElementSibling.dataset.testid, 'grokButton');
-  control(late).nextElementSibling.remove(); await tick(); assert.equal(control(late), null);
-  const semantic = late.querySelector('button'); semantic.title = 'Grok'; await tick(); assert.ok(control(late));
+  assert.equal(control(late), fallback);
+  control(late).nextElementSibling.remove(); await tick();
+  assert.equal(fallback.nextElementSibling.dataset.testid, 'tweetText');
+  const semantic = late.querySelector('header button'); semantic.title = 'Grok'; await tick();
+  assert.equal(fallback.nextElementSibling, semantic);
+  assert.equal(late.querySelectorAll('.xt-translate').length, 1);
+});
+
+test('posts without a visible Grok translate their own text on a localized home timeline', async t => {
+  const app = setup(t);
+  const main = app.d.querySelector('main');
+  main.innerHTML = '<div role="tablist"><a role="tab" aria-selected="true">為你推薦</a></div>';
+  for (const markup of ['<div data-testid="tweet"></div>', '<article role="article"></article>']) {
+    main.insertAdjacentHTML('beforeend', markup);
+    const article = main.lastElementChild;
+    article.innerHTML = '<div data-testid="quoteTweet"><div data-testid="tweetText">Quote</div></div>' +
+      '<div hidden><button aria-label="Ask Grok"></button></div>';
+    await tick();
+    assert.equal(control(article), null);
+    article.insertAdjacentHTML('beforeend', '<div data-testid="tweetText" lang="en">Original post</div>');
+    await tick();
+    const button = control(article);
+    assert.equal(button.nextElementSibling, article.lastElementChild);
+    assert.equal(article.firstElementChild.querySelector('.xt-translate'), null);
+    const before = app.requests.length;
+    button.click();
+    assert.equal(app.requests.length, before + 1);
+    assert.equal(JSON.parse(app.requests[before].data).messages[1].content, 'Original post');
+    const grok = article.querySelector('[aria-label="Ask Grok"]');
+    grok.parentElement.hidden = false;
+    await tick();
+    assert.equal(grok.previousElementSibling, button);
+    assert.equal(article.querySelectorAll('.xt-translate').length, 1);
+  }
+});
+
+test('home timeline articles with no test IDs support Explain, text fallback and quoted cards', async t => {
+  const app = setup(t);
+  const list = app.d.createElement('ul');
+  list.innerHTML = '<li><div role="article"><article role="none">' +
+    '<div><span><button aria-label="Explain this post"></button></span><button aria-label="More"></button></div>' +
+    '<div role="link"><div dir="auto" lang="fr">Quoted post</div></div>' +
+    '<div dir="auto" lang="en"><span>Original <a href="/example">mention</a></span><button lang="en">Show more</button></div>' +
+    '<a href="/card"><div dir="auto" lang="fr">Card preview</div></a>' +
+    '</article></div></li>';
+  app.d.querySelector('main').append(list);
+  await tick();
+  const article = list.querySelector('article');
+  const button = control(article);
+  const trigger = article.querySelector('[aria-label="Explain this post"]').parentElement;
+  assert.equal(button.nextElementSibling, trigger);
+  trigger.remove();
+  await tick();
+  assert.equal(button.nextElementSibling.getAttribute('lang'), 'en');
+  assert.equal(article.querySelectorAll('.xt-translate').length, 1);
+  button.click();
+  assert.equal(JSON.parse(app.requests[0].data).messages[1].content, 'Original mention');
+});
+
+test('X automatic translation without a lang attribute reads only the displayed post', async t => {
+  const app = setup(t, { path: '/user/status/123' });
+  const article = app.d.createElement('article');
+  article.innerHTML = '<div dir="auto">Translated from Russian</div><button>Show original</button>' +
+    '<div class="whitespace-pre-wrap" dir="auto"><span>A visible <a href="/tag">link</a></span></div>' +
+    '<div dir="auto">Rate this translation:</div>' +
+    '<div role="link"><div class="whitespace-pre-wrap" dir="auto">Quoted post</div></div>';
+  app.d.querySelector('main').append(article);
+  await tick();
+  const button = control(article);
+  assert.equal(button.nextElementSibling, article.querySelector('.whitespace-pre-wrap'));
+  button.click();
+  assert.equal(JSON.parse(app.requests[0].data).messages[1].content, 'A visible link');
+  assert.equal(app.d.querySelector('.xt-source').textContent, 'A visible link');
+  app.respond(0, '可见的链接');
+  assert.equal(result(app), '可见的链接');
 });
 
 test('extracts line breaks and emoji, excludes nested quoted posts and sends direct DeepSeek request only on click', async t => {
@@ -107,11 +182,11 @@ test('Qwen domestic/international direct calls use separate keys, model and lang
   assert.equal(app.store.get(prefix + 'deepseek.key'), 'secret-deepseek');
 });
 
-test('routes and selected tabs prevent injection outside supported pages', async t => {
+test('home timelines support different tab languages and clean up on unsupported routes', async t => {
   const app = setup(t, { path: '/explore' }); const a = await app.post(); assert.equal(control(a), null);
   app.w.history.pushState({}, '', '/home'); app.w.dispatchEvent(new app.w.PopStateEvent('popstate')); await tick(); assert.ok(control(a));
   app.d.querySelector('main').insertAdjacentHTML('afterbegin', '<div role="tablist"><a role="tab" aria-selected="true">Following</a></div>'); await tick(); assert.ok(control(a));
-  const tab = app.d.querySelector('[role=tab]'); tab.textContent = 'Custom list'; await tick(); assert.equal(control(a), null);
+  const tab = app.d.querySelector('[role=tab]'); tab.textContent = '為你推薦'; await tick(); assert.ok(control(a));
   tab.textContent = 'For you'; await tick(); assert.ok(control(a)); control(a).click();
   app.w.history.pushState({}, '', '/explore');
   await new Promise(resolve => setTimeout(resolve, 650));
@@ -637,7 +712,7 @@ test('status pages translate the main post and dynamically loaded replies next t
   control(reply).click();
   assert.equal(JSON.parse(app.requests[1].data).messages[1].content, 'Reply text');
   const late = await app.post('Late reply', false);
-  assert.equal(control(late), null);
+  assert.equal(control(late).nextElementSibling.dataset.testid, 'tweetText');
   late.querySelector('header').insertAdjacentHTML('beforeend', '<button title="Grok">G</button>');
   await tick(); assert.ok(control(late));
   main.insertAdjacentHTML('beforeend', '<div role="link"><article data-testid="tweet"><button title="Grok">G</button><div data-testid="tweetText">Quoted</div></article></div>');
@@ -1201,7 +1276,7 @@ test('search results translate posts and replies across filters and SPA navigati
     app.respond(app.requests.length - 1);
   }
   const late = await app.post('Late search reply', false);
-  assert.equal(control(late), null);
+  assert.equal(control(late).nextElementSibling.dataset.testid, 'tweetText');
   late.querySelector('header').insertAdjacentHTML('beforeend', '<button title="Grok">G</button>');
   await tick();
   assert.ok(control(late));
